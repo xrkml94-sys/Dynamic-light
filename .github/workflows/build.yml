@@ -1,0 +1,261 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+
+      - name: Generate project files
+        run: |
+          mkdir -p app/src/main/java/com/example/dynamiclight
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "DynamicLight"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.dynamiclight"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.dynamiclight"
+                  minSdk = 23
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature
+                  android:name="android.hardware.camera.flash"
+                  android:required="true" />
+              <application
+                  android:label="Dynamic Light"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/dynamiclight/MainActivity.kt <<'EOF'
+          package com.example.dynamiclight
+
+          import android.app.Activity
+          import android.content.Context
+          import android.graphics.Color
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var cm: CameraManager
+              private var camId: String? = null
+              private val handler = Handler(Looper.getMainLooper())
+
+              private var running = false
+              private var pattern: LongArray = longArrayOf()
+              private var idx = 0
+              private var speed = 1.0f
+              private lateinit var status: TextView
+
+              private val strobe = longArrayOf(80, 80)
+              private val blink = longArrayOf(500, 500)
+              private val pulse = longArrayOf(120, 120, 120, 800)
+              private val sos = buildList {
+                  repeat(3) { add(200L); add(200L) }
+                  repeat(3) { add(600L); add(200L) }
+                  repeat(3) { add(200L); add(200L) }
+                  add(1L); add(1400L)
+              }.toLongArray()
+
+              private val step = object : Runnable {
+                  override fun run() {
+                      if (!running) return
+                      setTorch(idx % 2 == 0)
+                      val delay = (pattern[idx] / speed).toLong().coerceAtLeast(30L)
+                      idx = (idx + 1) % pattern.size
+                      handler.postDelayed(this, delay)
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                  camId = cm.cameraIdList.firstOrNull {
+                      val c = cm.getCameraCharacteristics(it)
+                      c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
+                          c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+                  }
+                  if (camId == null) Toast.makeText(this, "No flash found", Toast.LENGTH_LONG).show()
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      setPadding(48, 96, 48, 48)
+                      setBackgroundColor(Color.parseColor("#121212"))
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "Dynamic Light"
+                      textSize = 28f
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                  })
+                  status = TextView(this).apply {
+                      text = "Off"
+                      textSize = 16f
+                      setTextColor(Color.LTGRAY)
+                      gravity = Gravity.CENTER
+                      setPadding(0, 16, 0, 32)
+                  }
+                  root.addView(status)
+
+                  fun addBtn(label: String, onClick: () -> Unit) {
+                      root.addView(Button(this).apply {
+                          text = label
+                          setOnClickListener { onClick() }
+                      }, LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                      ).apply { bottomMargin = 16 })
+                  }
+
+                  addBtn("Steady on") { stopLoop(); setTorch(true); status.text = "Steady on" }
+                  addBtn("Blink") { start(blink, "Blink") }
+                  addBtn("Strobe") { start(strobe, "Strobe") }
+                  addBtn("Pulse (heartbeat)") { start(pulse, "Pulse") }
+                  addBtn("SOS") { start(sos, "SOS") }
+                  addBtn("Stop") { stopLoop(); setTorch(false); status.text = "Off" }
+
+                  root.addView(TextView(this).apply {
+                      text = "Speed"
+                      setTextColor(Color.LTGRAY)
+                      setPadding(0, 32, 0, 0)
+                  })
+                  root.addView(SeekBar(this).apply {
+                      max = 40
+                      progress = 10
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                              speed = (p.coerceAtLeast(2)) / 10f
+                          }
+                          override fun onStartTrackingTouch(s: SeekBar?) {}
+                          override fun onStopTrackingTouch(s: SeekBar?) {}
+                      })
+                  })
+
+                  setContentView(root)
+              }
+
+              private fun start(p: LongArray, name: String) {
+                  stopLoop()
+                  pattern = p
+                  idx = 0
+                  running = true
+                  status.text = name
+                  handler.post(step)
+              }
+
+              private fun stopLoop() {
+                  running = false
+                  handler.removeCallbacks(step)
+              }
+
+              private fun setTorch(on: Boolean) {
+                  val id = camId ?: return
+                  try {
+                      cm.setTorchMode(id, on)
+                  } catch (e: Exception) {
+                  }
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  stopLoop()
+                  setTorch(false)
+                  status.text = "Off"
+              }
+          }
+          EOF
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DynamicLight-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
